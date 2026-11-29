@@ -2,12 +2,21 @@
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+build/
+dist/
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
 
-# Database and State
-hanbreaker_history.db
+# History and state the server writes next to itself
+*.db
+*.db-wal
+*.db-shm
 sync_state.json
+sync_state.json.tmp
+config.ini
 
 # IDEs
 .idea/

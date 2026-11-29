@@ -1,0 +1,168 @@
+"""The server's history: measurements and events in one SQLite file, read by OPC UA clients with HistoryRead.
+
+This is asyncua's SQLite history (HistorySQLite) with these changes:
+
+- Table names without quotes. asyncua names a table after its node ID, quotes included for string node IDs, and
+  then refuses the name.
+- Events are written directly, with a column for every field of the event types the source node emits. Columns
+  that a newer version of the server adds are added to an existing table.
+- Timestamps are always written with microseconds, in UTC, so that every row reads back.
+- Old rows are deleted once an hour, with an index on the time column, instead of a full scan after every insert.
+- The file uses SQLite's write-ahead log, so that frequent small writes stay cheap on an SD card.
+- Reading the history of a node that has none gives an empty answer instead of an error.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import aiosqlite
+from asyncua import Node, ua
+from asyncua.common.events import Event
+from asyncua.server.history_sql import HistorySQLite
+from asyncua.ua.ua_binary import variant_to_binary
+
+_LOGGER = logging.getLogger(__name__)
+
+PRUNE_EVERY = 3600.0  # seconds between deletions of old rows, per table
+
+
+def sql_time(value: datetime) -> str:
+    """A time as the history file stores it: ISO 8601 in UTC, always with microseconds."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat(" ", timespec="microseconds")
+
+
+class History(HistorySQLite):
+    """The history file. `keep` is how long rows are kept; None keeps them all."""
+
+    def __init__(self, path: str, keep: timedelta | None) -> None:
+        super().__init__(path)
+        self.keep = keep
+        self._pruned: dict[str, float] = {}  # table: time.monotonic() of its last pruning
+
+    async def init(self) -> None:
+        await super().init()
+        await self._db.execute("PRAGMA journal_mode=WAL")
+        await self._db.execute("PRAGMA synchronous=NORMAL")
+
+    def _get_table_name(self, node_id: ua.NodeId) -> str:
+        return f"{node_id.NamespaceIndex}_{node_id.Identifier}"
+
+    # Measurements
+
+    async def new_historized_node(self, node_id: ua.NodeId, period: timedelta | None, count: int = 0) -> None:
+        table = self._get_table_name(node_id)
+        self._datachanges_period[node_id] = self.keep, 0
+        await self._db.execute(
+            f'CREATE TABLE IF NOT EXISTS "{table}" (_Id INTEGER PRIMARY KEY NOT NULL, ServerTimestamp TIMESTAMP, '
+            "SourceTimestamp TIMESTAMP, StatusCode INTEGER, Value TEXT, VariantType TEXT, VariantBinary BLOB)"
+        )
+        await self._db.execute(f'CREATE INDEX IF NOT EXISTS "{table}.time" ON "{table}" (SourceTimestamp)')
+        await self._db.commit()
+
+    async def save_node_value(self, node_id: ua.NodeId, datavalue: ua.DataValue) -> None:
+        table = self._get_table_name(node_id)
+        now = datetime.now(timezone.utc)
+        variant = datavalue.Value if datavalue.Value is not None else ua.Variant(None)
+        status = datavalue.StatusCode.value if datavalue.StatusCode is not None else 0
+        row = (
+            sql_time(datavalue.ServerTimestamp or now),
+            sql_time(datavalue.SourceTimestamp or datavalue.ServerTimestamp or now),
+            status,
+            str(variant.Value),
+            variant.VariantType.name,
+            sqlite3.Binary(variant_to_binary(variant)),
+        )
+        try:
+            await self._db.execute(f'INSERT INTO "{table}" VALUES (NULL, ?, ?, ?, ?, ?, ?)', row)
+            await self._db.commit()
+        except aiosqlite.Error as exc:
+            _LOGGER.error("Couldn't store a value of %s in the history: %s", node_id.to_string(), exc)
+            return
+        await self._prune(table, "SourceTimestamp")
+
+    async def read_node_history(
+        self, node_id: ua.NodeId, start: datetime | None, end: datetime | None, nb_values: int
+    ) -> tuple[list[ua.DataValue], datetime | None]:
+        if node_id not in self._datachanges_period:
+            return [], None
+        return await super().read_node_history(node_id, start, end, nb_values)
+
+    # Events
+
+    async def new_event_source(self, source_id: ua.NodeId, event_types: list[Node]) -> None:
+        """Get the table of `source_id`'s events ready, with a column for every field of `event_types`."""
+        fields = sorted(await self._get_event_fields(event_types))
+        self._event_fields[source_id] = fields
+        self._datachanges_period[source_id] = self.keep
+        table = self._get_table_name(source_id)
+        columns = "".join(f', "{name}" BLOB' for name in fields)
+        await self._db.execute(
+            f'CREATE TABLE IF NOT EXISTS "{table}" '
+            f"(_Id INTEGER PRIMARY KEY NOT NULL, _Timestamp TIMESTAMP, _EventTypeName TEXT{columns})"
+        )
+        async with self._db.execute(f'PRAGMA table_info("{table}")') as cursor:
+            existing = {row[1] async for row in cursor}
+        for name in fields:
+            if name not in existing:  # a field that an earlier version of the server didn't have
+                await self._db.execute(f'ALTER TABLE "{table}" ADD COLUMN "{name}" BLOB')
+        await self._db.execute(f'CREATE INDEX IF NOT EXISTS "{table}.time" ON "{table}" (_Timestamp)')
+        await self._db.commit()
+
+    async def save_event(self, event: Event) -> None:
+        """Store `event` in the table of the node that emitted it (see new_event_source)."""
+        source_id = event.emitting_node
+        fields = self._event_fields.get(source_id)
+        if fields is None:
+            _LOGGER.error("Events of %s aren't stored: new_event_source() wasn't called.", source_id.to_string())
+            return
+        table = self._get_table_name(source_id)
+        names, values = [], []
+        for name in fields:
+            value = getattr(event, name, None)
+            if value is None:
+                continue  # stored as NULL, which reads back as an empty Variant
+            names.append(f'"{name}"')
+            values.append(sqlite3.Binary(variant_to_binary(ua.Variant(value, event.data_types[name]))))
+        event_type = getattr(event, "EventType", None)
+        event_time = getattr(event, "Time", None) or datetime.now(timezone.utc)
+        columns = "".join(f", {name}" for name in names)
+        placeholders = ", ?" * len(names)
+        try:
+            await self._db.execute(
+                f'INSERT INTO "{table}" (_Id, _Timestamp, _EventTypeName{columns}) VALUES (NULL, ?, ?{placeholders})',
+                (sql_time(event_time), event_type.to_string() if event_type is not None else None, *values),
+            )
+            await self._db.commit()
+        except aiosqlite.Error as exc:
+            _LOGGER.error("Couldn't store an event of %s in the history: %s", source_id.to_string(), exc)
+            return
+        await self._prune(table, "_Timestamp")
+
+    async def read_event_history(
+        self, source_id: ua.NodeId, start: datetime | None, end: datetime | None, nb_values: int, evfilter: Any
+    ) -> tuple[list[Event], Any]:
+        if source_id not in self._event_fields:
+            return [], None
+        return await super().read_event_history(source_id, start, end, nb_values, evfilter)
+
+    async def _prune(self, table: str, column: str) -> None:
+        if self.keep is None:
+            return
+        now = time.monotonic()
+        last = self._pruned.get(table)
+        if last is not None and now - last < PRUNE_EVERY:
+            return
+        self._pruned[table] = now
+        oldest = sql_time(datetime.now(timezone.utc) - self.keep)
+        try:
+            await self._db.execute(f'DELETE FROM "{table}" WHERE "{column}" < ?', (oldest,))
+            await self._db.commit()
+        except aiosqlite.Error as exc:
+            _LOGGER.error("Couldn't delete old rows of %s from the history: %s", table, exc)
