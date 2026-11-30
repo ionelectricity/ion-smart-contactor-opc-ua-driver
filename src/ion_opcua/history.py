@@ -43,6 +43,16 @@ def sql_time(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(" ", timespec="microseconds")
 
 
+def _read_time(value: bytes) -> datetime:
+    """A TIMESTAMP column as a datetime in UTC. asyncua's history reads them through sqlite3's converters; this
+    one takes the place of sqlite3's default, which Python deprecated in 3.12."""
+    parsed = datetime.fromisoformat(value.decode())
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+sqlite3.register_converter("TIMESTAMP", _read_time)
+
+
 _NUMBERS = frozenset({ua.VariantType.Float, ua.VariantType.Double})
 
 

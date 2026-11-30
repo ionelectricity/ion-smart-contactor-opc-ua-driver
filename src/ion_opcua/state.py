@@ -50,4 +50,6 @@ def save_cursor(path: str, cursor: EventCursor) -> None:
     temporary = f"{path}.tmp"
     with open(temporary, "w", encoding="utf-8") as file:
         json.dump({SYSTEM_KEY: cursor.system, POWER_QUALITY_KEY: cursor.power_quality}, file)
+        file.flush()
+        os.fsync(file.fileno())  # on disk before it replaces the old file
     os.replace(temporary, path)
