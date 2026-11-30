@@ -64,6 +64,8 @@ GOOD = ua.StatusCodes.Good
 WAITING = ua.StatusCodes.BadWaitingForInitialData  # before the first reading
 OFFLINE = ua.StatusCodes.BadCommunicationError  # the relay can't be read just now
 STALE = ua.StatusCodes.UncertainLastUsableValue  # the relay's measurements are more than 30 s old
+CLOCK_AHEAD = timedelta(minutes=5)  # a reading further in the future than this means the relay's clock is wrong
+CLOCK_BEHIND = timedelta(days=1)  # ... and so does one older than this (a stale reading is a few minutes old)
 
 
 # Engineering units, as UNECE codes (OPC UA Part 8, EUInformation).
@@ -274,7 +276,7 @@ class RelayServer:
         self._relay = relay
         self._command_timeout = command_timeout
         keep = timedelta(days=config.history_days) if config.history_days > 0 else None
-        self.history = History(config.history_file, keep)
+        self.history = History(config.history_file, keep, config.history_interval)
         self.server: Server = ConcurrentCallServer()
         self.server.iserver.history_manager.set_storage(self.history)
         self.idx = 0
@@ -287,6 +289,7 @@ class RelayServer:
         self._applied = float("-inf")  # time.monotonic() when the reading on show was started
         self._lock = asyncio.Lock()  # one change of the address space at a time
         self._started = False
+        self._clock_wrong = False
 
     # Start and stop
 
@@ -352,20 +355,36 @@ class RelayServer:
             self._applied = started
             now = datetime.now(timezone.utc)
             measured = STALE if reading.stale else GOOD
+            measured_at = self._source_time(reading.time, now)
             await self._write("Stale", reading.stale, ua.VariantType.Boolean, when=now)
             for m in RELAY_MEASUREMENTS:
                 await self._write(m.name, getattr(reading, m.attribute) * m.scale, ua.VariantType.Double,
-                                  measured, reading.time)
+                                  measured, measured_at)
             for channel in reading.channels:
                 prefix = f"Channel{channel.channel}."
                 for m in CHANNEL_MEASUREMENTS:
                     await self._write(prefix + m.name, getattr(channel, m.attribute) * m.scale,
-                                      ua.VariantType.Double, measured, reading.time)
+                                      ua.VariantType.Double, measured, measured_at)
                 await self._write(prefix + "RelayOn", channel.relay_on, ua.VariantType.Boolean, when=now)
                 await self._write(prefix + "Group", channel.group, ua.VariantType.UInt32, when=now)
             await self._show_groups(reading.groups, now)
             # Last, so that a client that sees Connected become true finds every other value updated too.
             await self._write("Connected", True, ua.VariantType.Boolean, when=now)
+
+    def _source_time(self, measured: datetime, now: datetime) -> datetime:
+        """When the relay measured, for the SourceTimestamp: its own time, unless its clock is clearly wrong (a
+        relay whose clock was never set), which would put the values outside the history's time range."""
+        wrong = measured > now + CLOCK_AHEAD or measured < now - CLOCK_BEHIND
+        if wrong != self._clock_wrong:
+            self._clock_wrong = wrong
+            if wrong:
+                _LOGGER.warning(
+                    "The relay's clock says %s UTC. Until it is set, measurements carry this computer's time.",
+                    measured.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+            else:
+                _LOGGER.info("The relay's clock is right again.")
+        return now if wrong else measured
 
     async def show_offline(self) -> None:
         """The relay can't be read: every value it gave gets BadCommunicationError (and, as OPC UA has it, a

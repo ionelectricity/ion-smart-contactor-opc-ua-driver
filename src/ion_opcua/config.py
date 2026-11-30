@@ -47,6 +47,7 @@ class ServerConfig:
     name: str = "iON Smart Relay"
     history_file: str = "smart_relay_history.db"
     history_days: float = 30.0  # 0 keeps everything
+    history_interval: float = 60.0  # seconds between stored measurements of a variable; 0 stores every change
     state_file: str = "sync_state.json"
     read_only: bool = False  # True leaves out the methods that switch the relay and set modes
 
@@ -61,7 +62,7 @@ _RELAY_KEYS = {
     "address", "port", "https", "passcode", "ca_cert", "verify", "client_cert", "client_key",
     "poll_interval", "events_interval", "command_timeout",
 }
-_SERVER_KEYS = {"endpoint", "name", "history_file", "history_days", "state_file", "read_only"}
+_SERVER_KEYS = {"endpoint", "name", "history_file", "history_days", "history_interval", "state_file", "read_only"}
 _HTTPS = {"auto": None, "on": True, "off": False}
 
 
@@ -132,6 +133,7 @@ def _server(where: str, options: configparser.SectionProxy) -> ServerConfig:
             f"not {endpoint!r}."
         )
     history_days = _number(where, options, "history_days", defaults.history_days, minimum=0.0, unit="days")
+    history_interval = _number(where, options, "history_interval", defaults.history_interval, minimum=0.0)
     try:
         read_only = options.getboolean("read_only", fallback=False)
     except ValueError as exc:
@@ -141,6 +143,7 @@ def _server(where: str, options: configparser.SectionProxy) -> ServerConfig:
         name=options.get("name", "").strip() or defaults.name,
         history_file=options.get("history_file", "").strip() or defaults.history_file,
         history_days=history_days,
+        history_interval=history_interval,
         state_file=options.get("state_file", "").strip() or defaults.state_file,
         read_only=read_only,
     )

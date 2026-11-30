@@ -8,6 +8,7 @@ This is asyncua's SQLite history (HistorySQLite) with these changes:
   that a newer version of the server adds are added to an existing table.
 - Timestamps are always written with microseconds, in UTC, so that every row reads back.
 - Old rows are deleted once an hour, with an index on the time column, instead of a full scan after every insert.
+- Measurements can be thinned out to one row per node and interval, so that a month of history stays small.
 - The file uses SQLite's write-ahead log, so that frequent small writes stay cheap on an SD card.
 - Reading the history of a node that has none gives an empty answer instead of an error.
 """
@@ -38,13 +39,22 @@ def sql_time(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(" ", timespec="microseconds")
 
 
-class History(HistorySQLite):
-    """The history file. `keep` is how long rows are kept; None keeps them all."""
+_NUMBERS = frozenset({ua.VariantType.Float, ua.VariantType.Double})
 
-    def __init__(self, path: str, keep: timedelta | None) -> None:
+
+class History(HistorySQLite):
+    """The history file. `keep` is how long rows are kept; None keeps them all.
+
+    `interval` thins out measurements: a number is stored at most once per `interval` seconds per node, unless
+    its status code changes. Other values (on or off, modes) are stored at every change. 0 stores every change.
+    """
+
+    def __init__(self, path: str, keep: timedelta | None, interval: float = 0.0) -> None:
         super().__init__(path)
         self.keep = keep
+        self.interval = interval
         self._pruned: dict[str, float] = {}  # table: time.monotonic() of its last pruning
+        self._stored: dict[ua.NodeId, tuple[float, int]] = {}  # node: time.monotonic() and status of its last row
 
     async def init(self) -> None:
         await super().init()
@@ -71,6 +81,11 @@ class History(HistorySQLite):
         now = datetime.now(timezone.utc)
         variant = datavalue.Value if datavalue.Value is not None else ua.Variant(None)
         status = datavalue.StatusCode.value if datavalue.StatusCode is not None else 0
+        if self.interval > 0 and variant.VariantType in _NUMBERS:
+            last = self._stored.get(node_id)
+            if last is not None and last[1] == status and time.monotonic() - last[0] < self.interval:
+                return
+        self._stored[node_id] = time.monotonic(), status
         row = (
             sql_time(datavalue.ServerTimestamp or now),
             sql_time(datavalue.SourceTimestamp or datavalue.ServerTimestamp or now),

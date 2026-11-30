@@ -45,6 +45,7 @@ def test_every_option(tmp_path: Path) -> None:
         name = Plant room relay
         history_file = /var/lib/ion-opcua/history.db
         history_days = 0
+        history_interval = 0
         state_file = /var/lib/ion-opcua/sync_state.json
         read_only = yes
         """)
@@ -56,7 +57,7 @@ def test_every_option(tmp_path: Path) -> None:
         ),
         server=ServerConfig(
             endpoint="opc.tcp://127.0.0.1:4841/", name="Plant room relay", history_file="/var/lib/ion-opcua/history.db",
-            history_days=0.0, state_file="/var/lib/ion-opcua/sync_state.json", read_only=True,
+            history_days=0.0, history_interval=0.0, state_file="/var/lib/ion-opcua/sync_state.json", read_only=True,
         ),
     )
 
@@ -88,6 +89,7 @@ def test_https(tmp_path: Path) -> None:
         ("[relay]\naddress = a\n[server]\nhistory_days = -1\n", "history_days must be at least 0 days"),
         ("[relay]\naddress = a\n[server]\nport = 4840\n", "unknown option 'port'"),
         ("[relay]\naddress = a\n[server]\nread_only = perhaps\n", "read_only must be yes or no"),
+        ("[relay]\naddress = a\n[server]\nhistory_interval = -5\n", "history_interval must be at least 0 seconds"),
     ],
 )
 def test_mistakes_are_explained(tmp_path: Path, text: str, message: str) -> None:
