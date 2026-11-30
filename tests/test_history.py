@@ -127,9 +127,9 @@ def test_events_are_stored_and_read_back(tmp_path: Path) -> None:
         generator.event.Message = ua.LocalizedText("Voltage dip on channel 2")
         generator.event.Time = when
         await history.save_event(generator.event)
-        events, _ = await history.read_event_history(
-            device, when - timedelta(hours=1), when + timedelta(hours=1), 0, select("Time", "Message", "Channel", "Value")
-        )
+        fields = select("Time", "Message", "Channel", "Value")
+        hour = timedelta(hours=1)
+        events, _ = await history.read_event_history(device, when - hour, when + hour, 0, fields)
         assert len(events) == 1
         stored = events[0]
         assert stored.Channel == 2
@@ -149,7 +149,8 @@ def test_events_are_stored_and_read_back(tmp_path: Path) -> None:
         generator2.event.Kind = "swell"
         generator2.event.Time = when + timedelta(minutes=1)
         await again.save_event(generator2.event)
-        events, _ = await again.read_event_history(device2, when - timedelta(hours=1), None, 0, select("Channel", "Kind"))
+        fields = select("Channel", "Kind")
+        events, _ = await again.read_event_history(device2, when - timedelta(hours=1), None, 0, fields)
         assert [(e.Channel, e.Kind) for e in events] == [(2, None), (3, "swell")]
         await again.stop()
 

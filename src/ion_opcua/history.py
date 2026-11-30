@@ -98,7 +98,7 @@ class History(HistorySQLite):
 
     async def new_event_source(self, source_id: ua.NodeId, event_types: list[Node]) -> None:
         """Get the table of `source_id`'s events ready, with a column for every field of `event_types`."""
-        fields = sorted(await self._get_event_fields(event_types))
+        fields = sorted(set(await self._get_event_fields(event_types)))  # types can share a field name
         self._event_fields[source_id] = fields
         self._datachanges_period[source_id] = self.keep
         table = self._get_table_name(source_id)
