@@ -35,10 +35,10 @@ ion-opcua config.ini
 
 It logs to the terminal; `-v` adds debug messages. Ctrl+C or SIGTERM stops it. Connect any OPC UA client, such as UaExpert, to `opc.tcp://<computer>:4840/freeopcua/server/`.
 
-To start it with the computer on Linux, give it a user of its own, and keep the configuration, which may hold the relay's passcode, readable by that user only:
+To start it with the computer on Linux, give it a user of its own, and let only root and that user read the configuration, which may hold the relay's passcode:
 
 ```
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin ion-opcua
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ion-opcua
 sudo install -d /etc/ion-opcua
 sudo install -m 640 -g ion-opcua config.ini /etc/ion-opcua/config.ini
 ```
