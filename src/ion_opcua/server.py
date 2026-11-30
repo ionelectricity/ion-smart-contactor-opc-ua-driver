@@ -15,7 +15,9 @@ import asyncio
 import logging
 import re
 import socket
+import sqlite3
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -41,6 +43,7 @@ from ion_lan import (
     RelayEvent,
     RelayGroup,
     RelayInfo,
+    RelayLockedError,
     RelayMode,
     RelayModeError,
     RelayReading,
@@ -240,6 +243,12 @@ _PQ_SEVERITY = {PowerQualityKind.INTERRUPTION: 800, PowerQualityKind.DIP: 700, P
 _NULL_TIME = ua.get_win_epoch()  # OPC UA's null DateTime
 
 
+def _local_time(when: datetime) -> ua.TimeZoneDataType:
+    """The LocalTime field of an event: this computer's offset from UTC at `when`, as asyncua fills it in."""
+    local = time.localtime(when.timestamp())
+    return ua.TimeZoneDataType(Offset=local.tm_gmtoff // 60, DaylightSavingInOffset=bool(local.tm_isdst > 0))
+
+
 # Address space
 
 @dataclass
@@ -301,7 +310,10 @@ class RelayServer:
         """Open the history file and listen on the endpoint. Raises OSError when either fails."""
         server = self.server
         try:
-            await server.init()  # opens the history file
+            try:
+                await server.init()  # opens the history file
+            except sqlite3.Error as exc:
+                raise OSError(f"Can't open the history file {self.config.history_file}: {exc}") from exc
             server.set_endpoint(self.config.endpoint)
             server.set_server_name(self.config.name)
             server.set_security_policy([ua.SecurityPolicyType.NoSecurity])
@@ -370,6 +382,7 @@ class RelayServer:
             await self._show_groups(reading.groups, now)
             # Last, so that a client that sees Connected become true finds every other value updated too.
             await self._write("Connected", True, ua.VariantType.Boolean, when=now)
+            await self.history.flush_due()
 
     def _source_time(self, measured: datetime, now: datetime) -> datetime:
         """When the relay measured, for the SourceTimestamp: its own time, unless its clock is clearly wrong (a
@@ -397,6 +410,7 @@ class RelayServer:
                     continue
                 await self._write(name, value, variant_type, OFFLINE, now)
             self._applied = time.monotonic()  # a poll that was under way doesn't undo this
+            await self.history.flush_due()
 
     async def publish_event(self, event: RelayEvent) -> None:
         """Send one of the relay's events to subscribers, and store it in the history."""
@@ -429,21 +443,31 @@ class RelayServer:
             }
             message, severity = device_message(event), 500 if event.kind is DeviceEventKind.POWER_UP else 300
         opcua_event = generator.event
+        received = datetime.now(timezone.utc)
+        opcua_event.EventId = uuid.uuid4().hex.encode("ascii")
+        opcua_event.Time = event.time
+        opcua_event.ReceiveTime = received
+        opcua_event.LocalTime = _local_time(event.time)
+        opcua_event.Message = ua.LocalizedText(message)
         opcua_event.SourceNode = source
         opcua_event.SourceName = source_name
         opcua_event.Severity = severity
         opcua_event.RecordIndex = event.index
         for name, value in fields.items():
             setattr(opcua_event, name, value)
-        await generator.trigger(time_attr=event.time, message=message)
-        # Clients that subscribe to the Server object, as many do by default, get the relay's events too.
+        # First the history: if that fails, the driver tries this event again later, and nobody got it twice.
+        await self.history.save_event(opcua_event)
         relay_id = opcua_event.emitting_node
-        opcua_event.emitting_node = ua.NodeId(ua.ObjectIds.Server)
+        subscriptions = self.server.iserver.isession.subscription_service
         try:
-            await self.server.iserver.isession.subscription_service.trigger_event(opcua_event)
+            await subscriptions.trigger_event(opcua_event)
+            # Clients that subscribe to the Server object, as many do by default, get the relay's events too.
+            opcua_event.emitting_node = ua.NodeId(ua.ObjectIds.Server)
+            await subscriptions.trigger_event(opcua_event)
+        except Exception:  # stored already: the event counts as copied
+            _LOGGER.exception("Couldn't send an event to the subscribers.")
         finally:
             opcua_event.emitting_node = relay_id
-        await self.history.save_event(opcua_event)
 
     # Building the address space
 
@@ -715,13 +739,15 @@ class RelayServer:
                 [ON_INPUT], lambda on: self._switch(number, on),
             )
             await self._add_method(
-                node, f"{path}.SetGroupMode", "Choose what drives the group: schedule, manual_override or managed.",
+                node, f"{path}.SetGroupMode",
+                "Choose what drives the group: schedule, manual_override or managed. A locked group takes no mode "
+                "until ReleaseGroup.",
                 [MODE_INPUT], lambda mode: self._set_mode(number, mode),
             )
             await self._add_method(
                 node, f"{path}.ReleaseGroup",
                 "Release a locked group (after a protection trip or a switch on the panel) by putting it in manual "
-                "override. Its relays stay as they are.",
+                "override. Its relays stay as they are. A group that isn't locked stays as it is.",
                 [], lambda: self._release(number),
             )
         if self._started:
@@ -732,11 +758,16 @@ class RelayServer:
 
     async def _remove_group(self, number: int) -> None:
         nodes = self._groups.pop(number)
+        prefix = f"Group{number}."
+        paths = [p for p in self._nodes if p.startswith(prefix)]
+        # Clients that monitor the group's values see them go, before the nodes do: asyncua doesn't tell them.
+        gone = ua.DataValue(StatusCode=ua.StatusCode(ua.StatusCodes.BadNodeIdUnknown))
+        for path in paths:
+            await self.server.write_attribute_value(self._nodes[path], gone)
         if self._started:
             await self.server.dehistorize_node_data_change(nodes.historized)
         await self.server.delete_nodes([nodes.node], recursive=True)
-        prefix = f"Group{number}."
-        for path in [p for p in self._nodes if p.startswith(prefix)]:
+        for path in paths:
             del self._nodes[path]
             self._values.pop(path, None)
         _LOGGER.info("Group %d has no channels any more, so it was removed.", number)
@@ -810,8 +841,22 @@ class RelayServer:
         if mode is None:
             names = ", ".join(m.value for m in RelayMode.COMMANDABLE)
             raise ValueError(f"The mode must be {names}, not {text!r}.")
-        groups = () if group is None else (group,)
-        return await self._commands().set_mode(mode, *groups, timeout=self._command_timeout)
+        relay, groups = self._commands(), () if group is None else (group,)
+        if mode is RelayMode.MANUAL_OVERRIDE:
+            # Manual override also releases a locked group. Releasing a protection trip should be a decision of
+            # its own, so here only ReleaseGroup does it, and a client taking control of every group doesn't.
+            locked = [g for g in await relay.read_groups() if g.locked and (group is None or g.group == group)]
+            if locked:
+                listed = ", ".join(f"group {g.group} ({g.mode.value})" for g in locked)
+                message = f"Locked: {listed}. ReleaseGroup releases a locked group."
+                raise RelayLockedError(message, [g.group for g in locked])
+        return await relay.set_mode(mode, *groups, timeout=self._command_timeout)
 
     async def _release(self, group: int) -> RelayReading:
-        return await self._commands().set_mode(RelayMode.MANUAL_OVERRIDE, group, timeout=self._command_timeout)
+        relay = self._commands()
+        current = await relay.read_groups()
+        if not any(g.group == group and g.locked for g in current):
+            if not any(g.group == group for g in current):
+                raise GroupError(f"Group {group} has no channels, so it doesn't exist.")
+            return await relay.read()  # not locked: nothing to release, and its mode stays as it is
+        return await relay.set_mode(RelayMode.MANUAL_OVERRIDE, group, timeout=self._command_timeout)

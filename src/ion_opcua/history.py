@@ -5,11 +5,13 @@ This is asyncua's SQLite history (HistorySQLite) with these changes:
 - Table names without quotes. asyncua names a table after its node ID, quotes included for string node IDs, and
   then refuses the name.
 - Events are written directly, with a column for every field of the event types the source node emits. Columns
-  that a newer version of the server adds are added to an existing table.
+  that a newer version of the server adds are added to an existing table. A failed insert raises, so that the
+  driver doesn't count the event as copied.
 - Timestamps are always written with microseconds, in UTC, so that every row reads back.
 - Old rows are deleted once an hour, with an index on the time column, instead of a full scan after every insert.
 - Measurements can be thinned out to one row per node and interval, so that a month of history stays small.
-- The file uses SQLite's write-ahead log, so that frequent small writes stay cheap on an SD card.
+- The file uses SQLite's write-ahead log, so that frequent small writes stay cheap on an SD card. Events are
+  committed with a full sync, before the driver saves its cursor.
 - Reading the history of a node that has none gives an empty answer instead of an error.
 """
 
@@ -30,6 +32,8 @@ from asyncua.ua.ua_binary import variant_to_binary
 _LOGGER = logging.getLogger(__name__)
 
 PRUNE_EVERY = 3600.0  # seconds between deletions of old rows, per table
+EARLIEST = datetime(2020, 1, 1, tzinfo=timezone.utc)  # an event stamped before this comes from a clock never set
+LATEST = timedelta(minutes=5)  # ... and so does one stamped further ahead than this
 
 
 def sql_time(value: datetime) -> str:
@@ -46,7 +50,9 @@ class History(HistorySQLite):
     """The history file. `keep` is how long rows are kept; None keeps them all.
 
     `interval` thins out measurements: a number is stored at most once per `interval` seconds per node, unless
-    its status code changes. Other values (on or off, modes) are stored at every change. 0 stores every change.
+    its status code changes. A change that comes sooner waits, and flush_due() stores the newest of those once
+    the interval has passed, so that the value a measurement settles on is always stored. Other values (on or
+    off, modes) are stored at every change. 0 stores every change.
     """
 
     def __init__(self, path: str, keep: timedelta | None, interval: float = 0.0) -> None:
@@ -55,11 +61,20 @@ class History(HistorySQLite):
         self.interval = interval
         self._pruned: dict[str, float] = {}  # table: time.monotonic() of its last pruning
         self._stored: dict[ua.NodeId, tuple[float, int]] = {}  # node: time.monotonic() and status of its last row
+        self._waiting: dict[ua.NodeId, ua.DataValue] = {}  # node: its newest value not stored yet
+        self._open = False
 
     async def init(self) -> None:
         await super().init()
+        self._open = True
         await self._db.execute("PRAGMA journal_mode=WAL")
         await self._db.execute("PRAGMA synchronous=NORMAL")
+
+    async def stop(self) -> None:
+        if self._open:
+            await self.flush_due(everything=True)
+            self._open = False
+        await super().stop()
 
     def _get_table_name(self, node_id: ua.NodeId) -> str:
         return f"{node_id.NamespaceIndex}_{node_id.Identifier}"
@@ -68,23 +83,47 @@ class History(HistorySQLite):
 
     async def new_historized_node(self, node_id: ua.NodeId, period: timedelta | None, count: int = 0) -> None:
         table = self._get_table_name(node_id)
+        try:
+            await self._db.execute(
+                f'CREATE TABLE IF NOT EXISTS "{table}" (_Id INTEGER PRIMARY KEY NOT NULL, ServerTimestamp TIMESTAMP, '
+                "SourceTimestamp TIMESTAMP, StatusCode INTEGER, Value TEXT, VariantType TEXT, VariantBinary BLOB)"
+            )
+            await self._db.execute(f'CREATE INDEX IF NOT EXISTS "{table}.time" ON "{table}" (SourceTimestamp)')
+            await self._db.commit()
+        except aiosqlite.Error as exc:  # the server goes on without this node's history
+            _LOGGER.error("Couldn't prepare the history of %s: %s", node_id.to_string(), exc)
+            return
         self._datachanges_period[node_id] = self.keep, 0
-        await self._db.execute(
-            f'CREATE TABLE IF NOT EXISTS "{table}" (_Id INTEGER PRIMARY KEY NOT NULL, ServerTimestamp TIMESTAMP, '
-            "SourceTimestamp TIMESTAMP, StatusCode INTEGER, Value TEXT, VariantType TEXT, VariantBinary BLOB)"
-        )
-        await self._db.execute(f'CREATE INDEX IF NOT EXISTS "{table}.time" ON "{table}" (SourceTimestamp)')
-        await self._db.commit()
 
     async def save_node_value(self, node_id: ua.NodeId, datavalue: ua.DataValue) -> None:
-        table = self._get_table_name(node_id)
-        now = datetime.now(timezone.utc)
+        if node_id not in self._datachanges_period:
+            return  # its table couldn't be made
         variant = datavalue.Value if datavalue.Value is not None else ua.Variant(None)
         status = datavalue.StatusCode.value if datavalue.StatusCode is not None else 0
         if self.interval > 0 and variant.VariantType in _NUMBERS:
             last = self._stored.get(node_id)
             if last is not None and last[1] == status and time.monotonic() - last[0] < self.interval:
+                self._waiting[node_id] = datavalue
                 return
+        waiting = self._waiting.pop(node_id, None)
+        if waiting is not None:  # the last value before a new status code, such as the relay going away
+            await self._insert(node_id, waiting)
+        await self._insert(node_id, datavalue)
+
+    async def flush_due(self, *, everything: bool = False) -> None:
+        """Store each value that waits for its interval, once the interval has passed (or at once)."""
+        now = time.monotonic()
+        for node_id, datavalue in list(self._waiting.items()):
+            last = self._stored.get(node_id)
+            if everything or last is None or now - last[0] >= self.interval:
+                del self._waiting[node_id]
+                await self._insert(node_id, datavalue)
+
+    async def _insert(self, node_id: ua.NodeId, datavalue: ua.DataValue) -> None:
+        table = self._get_table_name(node_id)
+        now = datetime.now(timezone.utc)
+        variant = datavalue.Value if datavalue.Value is not None else ua.Variant(None)
+        status = datavalue.StatusCode.value if datavalue.StatusCode is not None else 0
         self._stored[node_id] = time.monotonic(), status
         row = (
             sql_time(datavalue.ServerTimestamp or now),
@@ -131,12 +170,12 @@ class History(HistorySQLite):
         await self._db.commit()
 
     async def save_event(self, event: Event) -> None:
-        """Store `event` in the table of the node that emitted it (see new_event_source)."""
+        """Store `event` in the table of the node that emitted it (see new_event_source). Raises aiosqlite.Error
+        when it can't, and returns once the row is on disk."""
         source_id = event.emitting_node
         fields = self._event_fields.get(source_id)
         if fields is None:
-            _LOGGER.error("Events of %s aren't stored: new_event_source() wasn't called.", source_id.to_string())
-            return
+            raise aiosqlite.Error(f"events of {source_id.to_string()} have no table: new_event_source() wasn't called")
         table = self._get_table_name(source_id)
         names, values = [], []
         for name in fields:
@@ -146,18 +185,17 @@ class History(HistorySQLite):
             names.append(f'"{name}"')
             values.append(sqlite3.Binary(variant_to_binary(ua.Variant(value, event.data_types[name]))))
         event_type = getattr(event, "EventType", None)
-        event_time = getattr(event, "Time", None) or datetime.now(timezone.utc)
         columns = "".join(f", {name}" for name in names)
         placeholders = ", ?" * len(names)
+        await self._db.execute("PRAGMA synchronous=FULL")  # on disk before the driver saves its cursor
         try:
             await self._db.execute(
                 f'INSERT INTO "{table}" (_Id, _Timestamp, _EventTypeName{columns}) VALUES (NULL, ?, ?{placeholders})',
-                (sql_time(event_time), event_type.to_string() if event_type is not None else None, *values),
+                (sql_time(_stamp(event)), event_type.to_string() if event_type is not None else None, *values),
             )
             await self._db.commit()
-        except aiosqlite.Error as exc:
-            _LOGGER.error("Couldn't store an event of %s in the history: %s", source_id.to_string(), exc)
-            return
+        finally:
+            await self._db.execute("PRAGMA synchronous=NORMAL")
         await self._prune(table, "_Timestamp")
 
     async def read_event_history(
@@ -181,3 +219,15 @@ class History(HistorySQLite):
             await self._db.commit()
         except aiosqlite.Error as exc:
             _LOGGER.error("Couldn't delete old rows of %s from the history: %s", table, exc)
+
+
+def _stamp(event: Event) -> datetime:
+    """The time an event is filed under: when it happened, unless the relay's clock wasn't set then. Such an
+    event is filed under when the server received it, so that it isn't deleted as old at once."""
+    now = datetime.now(timezone.utc)
+    happened = getattr(event, "Time", None) or now
+    if happened.tzinfo is None:
+        happened = happened.replace(tzinfo=timezone.utc)
+    if EARLIEST <= happened <= now + LATEST:
+        return happened
+    return getattr(event, "ReceiveTime", None) or now

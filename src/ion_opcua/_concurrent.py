@@ -19,6 +19,7 @@ from asyncua.server.uaprocessor import UaProcessor
 from asyncua.ua.ua_binary import nodeid_from_binary
 
 _CALL = ua.NodeId(ua.ObjectIds.CallRequest_Encoding_DefaultBinary)
+MAX_CALLS = 8  # calls under way per connection; one more waits in line with the connection's other requests
 
 
 class _Processor(UaProcessor):
@@ -27,7 +28,7 @@ class _Processor(UaProcessor):
         self._calls: set[asyncio.Task[Any]] = set()
 
     async def process_message(self, seqhdr: Any, body: Any) -> Any:
-        if nodeid_from_binary(body.copy()) == _CALL:
+        if len(self._calls) < MAX_CALLS and nodeid_from_binary(body.copy()) == _CALL:
             task = asyncio.create_task(super().process_message(seqhdr, body))
             self._calls.add(task)
             task.add_done_callback(self._calls.discard)

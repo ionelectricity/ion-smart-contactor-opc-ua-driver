@@ -103,12 +103,15 @@ def _relay(where: str, options: configparser.SectionProxy) -> RelayConfig:
     client_cert, client_key = _file(where, options, "client_cert"), _file(where, options, "client_key")
     if client_key and not client_cert:
         raise ConfigError(f"{where}: client_key needs client_cert, the certificate it belongs to.")
+    ca_cert = _file(where, options, "ca_cert")
+    if ca_cert and not verify:
+        raise ConfigError(f"{where}: ca_cert checks the relay's certificate and verify = no doesn't: choose one.")
     return RelayConfig(
         address=address,
         port=_port(where, options),
         https=_HTTPS[https],
         passcode=options.get("passcode", "").strip() or None,
-        ca_cert=_file(where, options, "ca_cert"),
+        ca_cert=ca_cert,
         verify=verify,
         client_cert=client_cert,
         client_key=client_key,

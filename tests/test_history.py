@@ -7,6 +7,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import aiosqlite
 import pytest
 from asyncua import Server, ua
 
@@ -81,23 +82,58 @@ def test_old_values_are_deleted(tmp_path: Path) -> None:
 
 def test_measurements_are_thinned_out(tmp_path: Path) -> None:
     async def main() -> None:
-        history = History(str(tmp_path / "history.db"), timedelta(days=30), interval=60.0)
+        history = History(str(tmp_path / "history.db"), timedelta(days=30), interval=0.3)
         await history.init()
         relay_on = ua.NodeId("SmartRelay.Channel1.RelayOn", NS)
         await history.new_historized_node(VOLTAGE, None)
         await history.new_historized_node(relay_on, None)
         now = datetime.now(timezone.utc)
-        for second, volts in enumerate((230.0, 231.0, 232.0)):  # within a minute: only the first is kept
-            await history.save_node_value(VOLTAGE, value(volts, now + timedelta(seconds=second)))
-        offline = ua.DataValue(StatusCode=ua.StatusCode(ua.StatusCodes.BadCommunicationError), SourceTimestamp=now)
-        await history.save_node_value(VOLTAGE, offline)  # a new status code is kept at once
+
+        def at(second: float) -> datetime:
+            return now + timedelta(seconds=second)
+
+        for second, volts in enumerate((230.0, 231.0, 232.0)):  # within the interval: the first is stored ...
+            await history.save_node_value(VOLTAGE, value(volts, at(second)))
+        await history.flush_due()  # ... and the newest of the others waits for the interval
+        await asyncio.sleep(0.35)
+        await history.flush_due()  # stored now, so the value the voltage settled on is in the history
+        await history.save_node_value(VOLTAGE, value(229.0, at(3)))  # waits again
+        offline = ua.DataValue(StatusCode=ua.StatusCode(ua.StatusCodes.BadCommunicationError), SourceTimestamp=at(4))
+        await history.save_node_value(VOLTAGE, offline)  # a new status code: stored at once, after the waiting value
         for state in (True, False, True):  # values other than numbers: every change
             await history.save_node_value(relay_on, ua.DataValue(ua.Variant(state, ua.VariantType.Boolean)))
         values, _ = await history.read_node_history(VOLTAGE, now - timedelta(seconds=1), None, 0)
-        assert [v.StatusCode.value for v in values] == [0, ua.StatusCodes.BadCommunicationError]
-        assert values[0].Value.Value == 230.0
+        assert [v.Value.Value for v in values] == [230.0, 232.0, 229.0, None]
+        assert values[-1].StatusCode.value == ua.StatusCodes.BadCommunicationError
         states, _ = await history.read_node_history(relay_on, now - timedelta(seconds=1), None, 0)
         assert [v.Value.Value for v in states] == [True, False, True]
+
+        await history.save_node_value(VOLTAGE, value(231.0, at(5)))
+        await history.save_node_value(VOLTAGE, value(233.0, at(6)))  # waits ...
+        await history.stop()  # ... and is stored when the server stops
+        again = await open_history(tmp_path / "history.db")
+        await again.new_historized_node(VOLTAGE, None)
+        values, _ = await again.read_node_history(VOLTAGE, now - timedelta(seconds=1), None, 0)
+        assert [v.Value.Value for v in values][-2:] == [231.0, 233.0]
+        await again.stop()
+
+    run(main())
+
+
+def test_an_event_that_cannot_be_stored_raises(tmp_path: Path) -> None:
+    async def main() -> None:
+        server, device, event_type, generator = await event_server([("Channel", ua.VariantType.UInt32)])
+        history = await open_history(tmp_path / "history.db")
+        with pytest.raises(aiosqlite.Error):  # the table wasn't made, so the driver mustn't count it as copied
+            await history.save_event(generator.event)
+        await history.new_event_source(device, [event_type])
+        generator.event.Time = datetime(1970, 1, 1, 0, 0, 5, tzinfo=timezone.utc)  # a relay clock never set
+        generator.event.ReceiveTime = datetime.now(timezone.utc)
+        await history.save_event(generator.event)
+        history._pruned.clear()
+        await history._prune("2_SmartRelay", "_Timestamp")  # filed under when it was received: not deleted
+        events, _ = await history.read_event_history(device, None, None, 0, select("Time"))
+        assert [e.Time.year for e in events] == [1970]
         await history.stop()
 
     run(main())

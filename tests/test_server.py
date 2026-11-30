@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +103,12 @@ async def test_a_locked_group_takes_only_its_release(start: Any) -> None:
         await harness.call("Group2.SwitchGroup", ON)
     with pytest.raises(uaerrors.BadInvalidState):
         await harness.call("Group2.SetGroupMode", mode("schedule"))
+    with pytest.raises(uaerrors.BadInvalidState):  # manual override releases a lock only through ReleaseGroup
+        await harness.call("Group2.SetGroupMode", mode("manual_override"))
+    with pytest.raises(uaerrors.BadInvalidState):  # so taking control of every group leaves the lock alone
+        await harness.call("SetAllGroupsMode", mode("manual_override"))
+    assert await harness.value("Group2.Locked") is True
+    assert await harness.value("Group1.Mode") == "schedule"  # all or nothing
 
     await harness.call("Group2.ReleaseGroup")
     assert await harness.value("Group2.Locked") is False
@@ -107,6 +116,55 @@ async def test_a_locked_group_takes_only_its_release(start: Any) -> None:
     await harness.call("Group2.SwitchGroup", ON)
     assert await harness.value("Group2.On") is True
     assert harness.device.state()["on"][3] is True
+
+
+async def test_a_group_switched_on_the_panel(start: Any) -> None:
+    harness = await start()
+    harness.device.control({"local_control": {"1": False}})
+
+    async def switched_off_by_hand() -> bool:
+        return await harness.value("Group1.ReportedMode") == "local_control" and not await harness.value("Group1.On")
+
+    await eventually(switched_off_by_hand)
+    assert await harness.value("Group1.Locked") is True
+    await harness.call("Group1.ReleaseGroup")
+    assert await harness.value("Group1.Mode") == "manual_override"
+    assert await harness.value("Group1.On") is False  # the relays stay as the panel left them
+
+
+async def test_releasing_a_group_that_is_not_locked(start: Any) -> None:
+    harness = await start()
+    await harness.call("Group1.ReleaseGroup")  # nothing to release
+    assert await harness.value("Group1.Mode") == "schedule"  # still on its schedule
+    assert not [c for c in harness.device.state()["commands"] if c["method"] == "PATCH"]
+
+
+async def test_demand_management(start: Any) -> None:
+    harness = await start()
+    harness.device.control({"chip_mode": {"2": "managed_demandcontrol"}})
+
+    async def managed() -> bool:
+        return await harness.value("Group2.ModeCause") == "demandcontrol"
+
+    await eventually(managed)
+    assert await harness.value("Group2.Mode") == "managed"
+    assert await harness.value("Group2.ReportedMode") == "managed"
+    assert await harness.value("Group2.Switchable") is False
+    with pytest.raises(uaerrors.BadInvalidState):
+        await harness.call("Group2.SwitchGroup", ON)
+
+
+async def test_other_requests_are_answered_during_a_call(start: Any) -> None:
+    harness = await start()
+    await harness.call("Group1.SetGroupMode", mode("manual_override"))
+    switch = asyncio.ensure_future(harness.call("Group1.SwitchGroup", OFF))  # waits 3 s after the mode change
+    await asyncio.sleep(0.5)
+    began = time.monotonic()
+    assert await harness.value("Group1.Mode") == "manual_override"
+    assert time.monotonic() - began < 1.0
+    assert not switch.done()
+    await switch
+    assert await harness.value("Group1.On") is False
 
 
 async def test_every_group_at_once(start: Any) -> None:
@@ -210,6 +268,10 @@ async def test_events_live_and_in_history(start: Any, tmp_path: Path) -> None:
         return all(wanted <= {e.Message.Text for e in events.received} for events in (on_relay, on_server))
 
     await eventually(live)
+    await asyncio.sleep(3.5)  # one more check for events: nothing comes twice
+    for events in (on_relay, on_server):
+        messages = [e.Message.Text for e in events.received]
+        assert all(messages.count(text) == 1 for text in wanted)
     state = json.loads((tmp_path / "sync_state.json").read_text(encoding="utf-8"))
     assert state == {"events_idx": change.RecordIndex + 1, "evepqi_idx": dip.RecordIndex + 1}
 
@@ -267,6 +329,9 @@ async def test_regrouping(start: Any) -> None:
     assert await harness.value("Group3.Channels") == [3]
     assert await harness.value("Channel2.Group") == 2
 
+    changes = Changes()
+    subscription = await harness.client.create_subscription(50, changes)
+    await subscription.subscribe_data_change(harness.node("Group2.On"))
     harness.device.control({"groups": [1, 1, 1, 1]})
 
     async def one_group() -> bool:
@@ -275,9 +340,33 @@ async def test_regrouping(start: Any) -> None:
     await eventually(one_group)
     assert await harness.value("Group1.Channels") == [1, 2, 3, 4]
     assert (await harness.node("Group1").read_display_name()).Text == "Group 1: channels 1, 2, 3, 4"
+
+    async def told() -> bool:  # a client that monitored group 2 learns that it went
+        return ua.StatusCodes.BadNodeIdUnknown in changes.statuses
+
+    await eventually(told)
     await harness.call("Group1.SetGroupMode", mode("manual_override"))  # the group's methods still work
     await harness.call("Group1.SwitchGroup", ON)
     assert harness.device.state()["on"] == [True, True, True, True]
+
+    harness.device.control({"groups": [1, 1, 1, 2]})  # and back: group 2 comes again, with its methods
+
+    async def two_groups() -> bool:
+        return await groups(harness) == ["Group1", "Group2"]
+
+    await eventually(two_groups)
+    assert await harness.value("Group2.Channels") == [4]
+    assert (await harness.data("Group2.On")).StatusCode.is_good()
+    await harness.call("Group2.SetGroupMode", mode("schedule"))
+    assert await harness.value("Group2.Mode") == "schedule"
+
+
+class Changes:
+    def __init__(self) -> None:
+        self.statuses: list[int] = []
+
+    def datachange_notification(self, node: Any, value: Any, data: Any) -> None:
+        self.statuses.append(data.monitored_item.Value.StatusCode.value)
 
 
 async def test_the_relay_goes_away(start: Any) -> None:
@@ -340,6 +429,24 @@ async def test_a_wrong_passcode(start: Any, ion_sim: Any, caplog: pytest.LogCapt
     assert await harness.value("Connected") is False
     with pytest.raises(uaerrors.BadCommunicationError):
         await harness.call("SetAllGroupsMode", mode("schedule"))
+
+
+async def test_start_up_errors(tmp_path: Path) -> None:
+    from conftest import make_config
+
+    from ion_opcua.driver import Driver
+
+    config = make_config(tmp_path, 1)
+    first = Driver(config)
+    await first.start()
+    try:
+        with pytest.raises(OSError):  # the endpoint's port is taken
+            await Driver(config).start()
+    finally:
+        await first.stop()
+    missing = replace(config, server=replace(config.server, history_file=str(tmp_path / "nowhere" / "history.db")))
+    with pytest.raises(OSError, match="Can't open the history file"):
+        await Driver(missing).start()
 
 
 async def test_read_only(start: Any) -> None:

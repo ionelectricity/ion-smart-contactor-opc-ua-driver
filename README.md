@@ -35,7 +35,15 @@ ion-opcua config.ini
 
 It logs to the terminal; `-v` adds debug messages. Ctrl+C or SIGTERM stops it. Connect any OPC UA client, such as UaExpert, to `opc.tcp://<computer>:4840/freeopcua/server/`.
 
-To start it with the computer on Linux, a systemd unit such as `/etc/systemd/system/ion-opcua.service`:
+To start it with the computer on Linux, give it a user of its own, and keep the configuration, which may hold the relay's passcode, readable by that user only:
+
+```
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin ion-opcua
+sudo install -d /etc/ion-opcua
+sudo install -m 640 -g ion-opcua config.ini /etc/ion-opcua/config.ini
+```
+
+and a systemd unit, `/etc/systemd/system/ion-opcua.service`:
 
 ```ini
 [Unit]
@@ -44,7 +52,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+User=ion-opcua
 ExecStart=/opt/ion-opcua/bin/ion-opcua /etc/ion-opcua/config.ini
+StateDirectory=ion-opcua
 WorkingDirectory=/var/lib/ion-opcua
 Restart=on-failure
 
@@ -52,7 +62,7 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-Then `systemctl enable --now ion-opcua`. Relative paths in the configuration (the history and state files) are relative to the working directory.
+Then `sudo systemctl enable --now ion-opcua`. systemd makes `/var/lib/ion-opcua`, where the history and state files go: relative paths in the configuration are relative to the working directory. Certificate files must be readable by the `ion-opcua` user too.
 
 ## Configuration
 
@@ -138,11 +148,11 @@ Objects
 | `RelayOn` | Boolean | Whether the channel's relay is on (closed). |
 | `Group` | UInt32 | The relay group the channel is in. |
 
-The numbers are `AnalogUnitRangeType` variables with `EngineeringUnits` (UNECE codes) and, where a range makes sense, `EURange`; the counters are `AnalogUnitType`. Their source timestamp is when the relay measured.
+The numbers are `AnalogUnitRangeType` variables with `EngineeringUnits` (UNECE codes) and, where a range makes sense, `EURange`; the counters are `AnalogUnitType`. Their source timestamp is when the relay measured, unless the relay's clock is clearly wrong (more than five minutes ahead, or more than a day behind): then it is this computer's time, and the log says so once.
 
 ### Relay groups
 
-The relay switches its channels in groups: each channel is in one group, the channels of a group switch together, and each group has one mode. An installer sets the groups up; as the relay leaves the factory, each channel is a group of its own. A group exists while at least one channel is in it, so the server shows one to four group objects. When an installer regroups the channels, the server adds and removes group objects as the relay reports them, and updates their display names.
+The relay switches its channels in groups: each channel is in one group, the channels of a group switch together, and each group has one mode. An installer sets the groups up; as the relay leaves the factory, each channel is a group of its own. A group exists while at least one channel is in it, so the server shows one to four group objects. When an installer regroups the channels, the server adds and removes group objects as the relay reports them, and updates their display names. The variables of a group that goes away report `BadNodeIdUnknown` first; a client that monitored them subscribes again when the group comes back.
 
 | Variable | Type | |
 |---|---|---|
@@ -171,27 +181,30 @@ The relay switches its channels in groups: each channel is in one group, the cha
 | Method | On | Arguments | |
 |---|---|---|---|
 | `SwitchGroup` | each group | `On` (Boolean) | Switch the group on or off. The group must be in manual override. |
-| `SetGroupMode` | each group | `Mode` (String) | `schedule`, `manual_override` or `managed`. The case doesn't matter, and `ManualOverride` or `manual override` work too. |
-| `ReleaseGroup` | each group | none | Release a locked group by putting it in manual override; its relays stay as they are. Check why it locked first: a protection trips for a reason. |
+| `SetGroupMode` | each group | `Mode` (String) | `schedule`, `manual_override` or `managed`. The case doesn't matter, and `ManualOverride` or `manual override` work too. A locked group takes no mode until it is released. |
+| `ReleaseGroup` | each group | none | Release a locked group by putting it in manual override; its relays stay as they are. Check why it locked first: a protection trips for a reason. A group that isn't locked stays as it is. |
 | `SwitchAllGroups` | `SmartRelay` | `On` (Boolean) | Every group; each must be in manual override. |
-| `SetAllGroupsMode` | `SmartRelay` | `Mode` (String) | Every group. |
+| `SetAllGroupsMode` | `SmartRelay` | `Mode` (String) | Every group. None may be locked. |
 
-A group on its schedule or under demand management ignores switch commands, so put it in manual override first: `SetGroupMode("manual_override")`, then `SwitchGroup(true)`. The relay needs 3 seconds between a mode change and a switch command, and the server waits for them.
+A group on its schedule or under demand management ignores switch commands, so put it in manual override first: `SetGroupMode("manual_override")`, then `SwitchGroup(true)`. The relay needs 3 seconds between a mode change and a switch command, and the server waits for them. Only `ReleaseGroup` releases a locked group, so that a client taking control of every group can't clear a protection trip by the way.
 
-The methods return once the relay reports the change, which takes a second or two, and up to `command_timeout` seconds. **Give your client a call timeout of at least 15 seconds.** The server answers the client's other requests meanwhile. The variables show the new state as soon as a method returns.
+The methods return once the relay reports the change, which takes a second or two, and up to `command_timeout` seconds. **Give your client a call timeout of at least `command_timeout` plus 5 seconds: 15 seconds with the default.** The server answers the client's other requests meanwhile. The variables show the new state as soon as a method returns.
 
 When a method can't do what it was asked, it sends nothing to the relay where it can tell beforehand, and answers with a status code:
 
 | Status code | Why |
 |---|---|
-| `BadInvalidState` | The group's mode doesn't take the command: it follows its schedule or demand management, a mode change is still under way, or it is locked and the command isn't its release. Also when the relay refused a mode change. |
+| `BadInvalidState` | The group's mode doesn't take the command: it follows its schedule or demand management, a mode change is still under way, or it is locked and the command isn't `ReleaseGroup`. Also when the relay refused a mode change. |
 | `BadInvalidArgument` | A mode other than the three, or an argument of the wrong type (`BadTypeMismatch` in the argument's result). |
 | `BadArgumentsMissing`, `BadTooManyArguments` | The number of arguments. |
 | `BadTimeout` | The relay took the command but didn't report the change within `command_timeout`. It may still carry it out. |
 | `BadNotFound` | The group stopped existing: an installer regrouped the channels. |
 | `BadCommunicationError` | The relay can't be reached, or refused the passcode or the client certificate. |
 | `BadResourceUnavailable` | The relay is busy, or still starting. Try again in a few seconds. |
+| `BadNoData` | The relay has no data for the request yet. |
+| `BadNotSupported` | The relay's firmware doesn't offer this over the local network yet. |
 | `BadDeviceFailure` | The relay reported an error. |
+| `BadInternalError` | A bug in the server; the log has the details. |
 
 The server log has the reason in full.
 
@@ -207,7 +220,7 @@ The `SmartRelay` object emits the relay's events, and the `Server` object report
 
 `Time` is when the event happened on the relay (when it ended, for a voltage event), and `ReceiveTime` when the server got it. `Message` describes the event, such as "Voltage dip on channel 2: 196 V for 0.12 s" or "Channels 1, 2 and 3 switched off".
 
-The relay logs every event, and the server copies its logs in order. It saves how far it has come in the state file after each event, so after a restart it carries on with the next one, including events that happened while it wasn't running. On its first start it copies every event the relay still keeps: up to 4096 system events and 1024 voltage events.
+The relay logs every event, and the server copies its logs in order: it stores each event in the history, sends it to subscribers, and saves how far it has come in the state file. After a restart it carries on with the next event, including those that happened while it wasn't running. On its first start it copies every event the relay still keeps, up to 4096 system events and 1024 voltage events, and subscribers get those too: their `Time` says when they happened.
 
 ### History
 
@@ -229,14 +242,16 @@ The server offers OPC UA without encryption and accepts anonymous clients, so an
 
 This version replaces the driver's earlier one, which read the relay over its first local API. Clients set up for the earlier one need changing:
 
-- **Names.** The namespace URI is now `http://ionelectricity.com/UA/SmartRelay/`, and the server, the objects, the node IDs, the event types and the history file have new names (above). The earlier history file isn't read.
+- **Names.** The namespace URI is now `http://ionelectricity.com/UA/SmartRelay/`, and the server, the objects, the node IDs, the event types and the history file have new names (above). The earlier history file isn't read; to copy again the events that the relay still keeps into the new one, delete `sync_state.json` before the first start.
+- **Types.** Measurements are Double instead of Float, and `AnalogUnitRangeType` or `AnalogUnitType` instead of `AnalogItemType`.
 - **Configuration.** An INI file given on the command line replaces the settings in the source code. HTTPS, the passcode and client certificates now work.
 - **Relay groups instead of lines.** The relay now switches its channels in groups, so the switch and mode methods belong to the group objects: `SwitchGroup`, `SetGroupMode` and `ReleaseGroup`, and `SwitchAllGroups` and `SetAllGroupsMode` on the relay. `SetRelayState(LineIndex, State)`, `SetManualMode(LineIndex, State)`, `SetAllRelaysState(State)` and each line's `ManualMode` are gone. Each channel's `RelayState` is now `RelayOn`.
 - **A switch that would do nothing is refused.** Switching a group on its schedule answers `BadInvalidState`. Before, the call reported success and the relay ignored it.
 - **Methods wait for the relay.** They return once the relay reports the change, so clients need a call timeout of at least 15 seconds.
-- **Events.** Channels are numbered 1 to 4, as everywhere else in the address space; the earlier events counted from 0. The power-quality `Value` is now `Voltage`, in volts: the earlier value was the voltage divided by 100, by mistake. The system event's `EventTypeString`, `StateValue`, `OldValue` and `NewValue` are replaced by the readable fields of `RelayChangedEventType` and `DeviceEventType`. Events now also reach subscribers as they happen; before, they only went to the history.
+- **Locks.** A locked group takes no other mode until `ReleaseGroup`, not even manual override from `SetGroupMode` or `SetAllGroupsMode`.
+- **Events.** Channels are numbered 1 to 4, as everywhere else in the address space; the earlier events counted from 0. The power-quality `Value` is now `Voltage`, in volts: the earlier value was the voltage divided by 100, by mistake. Its `EventTypeString` is now `Kind`, with the names above. The system event's `EventTypeString`, `StateValue`, `OldValue` and `NewValue` are replaced by the readable fields of `RelayChangedEventType` and `DeviceEventType`. Events now also reach subscribers as they happen; before, they only went to the history.
 - **The state file carries on.** `sync_state.json` keeps its two keys, so the server goes on from where the earlier one stopped, and no event is copied twice.
-- **New values**: apparent power, power factor, energy counters and harmonic distortion per channel, the relay's totals and identity, and `Connected` and `Stale`. Values that the server can't read carry `BadCommunicationError` instead of keeping their last value with a good status.
+- **New values**: apparent power, power factor, energy counters and harmonic distortion per channel, the relay's totals and identity, and `Connected` and `Stale`. Values that the server can't read carry `BadCommunicationError` instead of keeping their last value with a good status. Source timestamps are this computer's time while the relay's clock is clearly wrong.
 - **History** keeps a measurement once a minute by default (`history_interval`), and on/off and mode changes as they happen.
 
 ## Development

@@ -9,6 +9,8 @@ import signal
 import sys
 from contextlib import suppress
 
+from ion_lan import IonLanError
+
 from . import __version__
 from .config import ConfigError, load_config
 from .driver import Driver
@@ -41,11 +43,15 @@ def main(argv: list[str] | None = None) -> int:
         logging.getLogger(chatty).setLevel(logging.WARNING)
     try:
         config = load_config(args.config)
+        driver = Driver(config)  # ion-lan checks the relay's settings: the address, the certificates
     except ConfigError as exc:
         print(f"ion-opcua: {exc}", file=sys.stderr)
         return 2
+    except (ValueError, IonLanError) as exc:
+        print(f"ion-opcua: {args.config}, [relay]: {exc}", file=sys.stderr)
+        return 2
     try:
-        asyncio.run(serve(Driver(config)))
+        asyncio.run(serve(driver))
     except KeyboardInterrupt:
         pass
     except (StateError, OSError) as exc:

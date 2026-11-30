@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from contextlib import suppress
+from collections.abc import Awaitable
 
 from ion_lan import AsyncSmartRelay, DeviceBusyError, DeviceConnectionError, EventCursor, IonLanError, NoDataError
 
@@ -58,14 +58,18 @@ class Driver:
         ]
 
     async def stop(self) -> None:
+        """Stop the loops, then the server (which ends the method calls under way), then the relay's client."""
         for task in self._tasks:
             task.cancel()
-        for task in self._tasks:
-            with suppress(asyncio.CancelledError):
-                await task
+        results = await asyncio.gather(*self._tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                _LOGGER.error("A loop of the driver had stopped: %r", result)
         self._tasks = []
-        await self.relay.aclose()
-        await self.server.stop()
+        try:
+            await self.server.stop()
+        finally:
+            await self.relay.aclose()
 
     async def run(self, stop: asyncio.Event) -> None:
         """Serve until `stop` is set."""
@@ -93,19 +97,26 @@ class Driver:
                     level = logging.WARNING if transient else logging.ERROR
                     _LOGGER.log(level, "Can't read the relay at %s: %s", self.relay.host, exc)
                 failing, need_info = True, True
-                await self.server.show_offline()
+                await self._show(self.server.show_offline())
                 delay = interval if transient else max(interval, RETRY_AFTER_FAILURE)
             except Exception:  # a bug: log it, and keep serving
                 _LOGGER.exception("Reading the relay at %s failed.", self.relay.host)
                 failing, need_info = True, True
-                await self.server.show_offline()
+                await self._show(self.server.show_offline())
                 delay = max(interval, RETRY_AFTER_FAILURE)
             else:
                 if failing:
                     _LOGGER.info("Reading the relay at %s again.", self.relay.host)
                     failing = False
-                await self.server.show_reading(reading, started)
+                await self._show(self.server.show_reading(reading, started))
             await asyncio.sleep(max(0.0, started + delay - time.monotonic()))
+
+    async def _show(self, update: Awaitable[None]) -> None:
+        """Update the address space. A failure there (a bug, a full disk) is logged, and the loop goes on."""
+        try:
+            await update
+        except Exception:
+            _LOGGER.exception("Couldn't update the OPC UA values.")
 
     async def _follow_events(self) -> None:
         interval = self.config.relay.events_interval

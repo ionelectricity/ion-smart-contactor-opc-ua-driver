@@ -33,7 +33,7 @@ def test_every_option(tmp_path: Path) -> None:
         https = on
         passcode = 12345678   ; a comment
         ca_cert = {tmp_path / "ca.pem"}
-        verify = no
+        verify = yes
         client_cert = {tmp_path / "client.pem"}
         client_key = {tmp_path / "client.key"}
         poll_interval = 5
@@ -52,7 +52,7 @@ def test_every_option(tmp_path: Path) -> None:
     assert load_config(path) == Config(
         relay=RelayConfig(
             address="192.168.1.51", port=8443, https=True, passcode="12345678", ca_cert=str(tmp_path / "ca.pem"),
-            verify=False, client_cert=str(tmp_path / "client.pem"), client_key=str(tmp_path / "client.key"),
+            verify=True, client_cert=str(tmp_path / "client.pem"), client_key=str(tmp_path / "client.key"),
             poll_interval=5.0, events_interval=6.0, command_timeout=12.5,
         ),
         server=ServerConfig(
@@ -60,6 +60,10 @@ def test_every_option(tmp_path: Path) -> None:
             history_days=0.0, history_interval=0.0, state_file="/var/lib/ion-opcua/sync_state.json", read_only=True,
         ),
     )
+
+
+def test_verify_off(tmp_path: Path) -> None:
+    assert load_config(write(tmp_path, "[relay]\naddress = a\nverify = no\n")).relay.verify is False
 
 
 def test_https(tmp_path: Path) -> None:
@@ -104,6 +108,24 @@ def test_a_client_key_needs_its_certificate(tmp_path: Path) -> None:
     path = write(tmp_path, f"[relay]\naddress = a\nclient_key = {tmp_path / 'client.key'}\n")
     with pytest.raises(ConfigError, match="client_key needs client_cert"):
         load_config(path)
+
+
+def test_a_certificate_authority_with_verify_off(tmp_path: Path) -> None:
+    (tmp_path / "ca.pem").write_text("-----BEGIN-----\n", encoding="utf-8")
+    path = write(tmp_path, f"[relay]\naddress = a\nca_cert = {tmp_path / 'ca.pem'}\nverify = no\n")
+    with pytest.raises(ConfigError, match="verify = no doesn't: choose one"):
+        load_config(path)
+
+
+def test_the_command_line_explains_what_ion_lan_refuses(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from ion_opcua.__main__ import main
+
+    (tmp_path / "ca.pem").write_text("not a certificate\n", encoding="utf-8")
+    path = write(tmp_path, f"[relay]\naddress = 192.168.1.50\nca_cert = {tmp_path / 'ca.pem'}\n")
+    assert main([path]) == 2
+    error = capsys.readouterr().err
+    assert error.startswith(f"ion-opcua: {path}, [relay]: ")
+    assert "Traceback" not in error
 
 
 def test_a_missing_file(tmp_path: Path) -> None:
