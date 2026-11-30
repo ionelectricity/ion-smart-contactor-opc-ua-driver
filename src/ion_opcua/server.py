@@ -351,8 +351,7 @@ class RelayServer:
                 return
             self._applied = started
             now = datetime.now(timezone.utc)
-            measured = ua.StatusCodes.UncertainLastUsableValue if reading.stale else GOOD
-            await self._write("Connected", True, ua.VariantType.Boolean, when=now)
+            measured = STALE if reading.stale else GOOD
             await self._write("Stale", reading.stale, ua.VariantType.Boolean, when=now)
             for m in RELAY_MEASUREMENTS:
                 await self._write(m.name, getattr(reading, m.attribute) * m.scale, ua.VariantType.Double,
@@ -365,9 +364,12 @@ class RelayServer:
                 await self._write(prefix + "RelayOn", channel.relay_on, ua.VariantType.Boolean, when=now)
                 await self._write(prefix + "Group", channel.group, ua.VariantType.UInt32, when=now)
             await self._show_groups(reading.groups, now)
+            # Last, so that a client that sees Connected become true finds every other value updated too.
+            await self._write("Connected", True, ua.VariantType.Boolean, when=now)
 
     async def show_offline(self) -> None:
-        """The relay can't be read: every value it gave keeps its last value with BadCommunicationError."""
+        """The relay can't be read: every value it gave gets BadCommunicationError (and, as OPC UA has it, a
+        null value) until the next reading."""
         async with self._lock:
             now = datetime.now(timezone.utc)
             await self._write("Connected", False, ua.VariantType.Boolean, when=now)
